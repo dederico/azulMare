@@ -361,6 +361,8 @@ _COLONY_ALIAS_TARGETS = {
     "centro de san pedro garza garcia": "San Pedro Garza Garcia Centro",
     "industrial": "Zona Industrial",
     "residencial chipinque": "Zona Residencia Chipinque",
+    "san agustin": "Zona San Agustín",
+    "valle de san angel": "Zona Valle San Ángel",
     "zona residencial chipinque": "Zona Residencia Chipinque",
 }
 COLONY_ALIASES = {
@@ -403,6 +405,32 @@ def _unique_approximate_colony_match(candidate: str) -> str | None:
     if best_score >= minimum_score and best_score - second_score >= minimum_margin:
         return best_value
     return None
+
+
+def _catalog_grounded_colony_base(candidate: str) -> str | None:
+    """Accept a sector-less public name only when the CIAC catalog grounds it.
+
+    Citizens commonly omit the sector from colonies that CIAC splits into
+    several entries (for example ``Residencial San Agustín``). Guessing one
+    sector would be incorrect, but rejecting the shared base loses valid
+    citizen evidence and unnecessarily transfers the chat. Preserve the
+    common catalog prefix only when it contains at least three words and is a
+    word-boundary prefix of one or more official entries.
+    """
+    words = candidate.split()
+    if len(words) < 3:
+        return None
+    prefix = f"{candidate} "
+    matches = [
+        canonical
+        for catalog_name, canonical in COLONY_CATALOG.items()
+        if catalog_name.startswith(prefix)
+    ]
+    if not matches:
+        return None
+    # Recover CIAC's spelling/capitalization for the shared prefix rather than
+    # persisting a lower-cased normalized value.
+    return " ".join(str(matches[0]).split()[:len(words)])
 
 
 _LOCATION_REJECTION_MARKERS = (
@@ -459,6 +487,7 @@ def canonical_report_colony_value(value: str | None) -> str | None:
         COLONY_CATALOG.get(candidate)
         or COLONY_ALIASES.get(candidate)
         or _unique_approximate_colony_match(candidate)
+        or _catalog_grounded_colony_base(candidate)
     )
 
 

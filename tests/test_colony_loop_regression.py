@@ -91,6 +91,26 @@ def test_residencial_san_agustin_ordinal_maps_to_the_exact_ciac_colony():
     ) == {"selection7": "Residencial San Agustín 2 Sector"}
 
 
+def test_sectorless_catalog_grounded_colonies_do_not_force_human_handoff():
+    expected = {
+        "Residencial San Agustín": "Residencial San Agustin",
+        "Valle de San Angel": "Zona Valle San Ángel",
+        "Bosques del Valle": "Zona Bosques del Valle",
+    }
+
+    for answer, canonical in expected.items():
+        assert extract_pending_report_answers("selection7", answer) == {
+            "selection7": canonical,
+        }
+
+
+def test_unknown_colony_is_not_accepted_as_a_catalog_grounded_base():
+    assert extract_pending_report_answers(
+        "selection7",
+        "Residencial Springfield",
+    ) == {}
+
+
 def test_street_and_number_in_one_pending_answer_are_both_preserved():
     assert extract_pending_report_answers(
         "selection5",

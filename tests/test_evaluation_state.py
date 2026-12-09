@@ -176,6 +176,72 @@ class EvaluationStateTests(unittest.TestCase):
 
         self.assertIsNone(get_evaluation_state(None, self.phone))
 
+    def test_durable_save_fails_closed_when_storage_is_unavailable(self):
+        storage = object()
+
+        with patch.object(
+            evaluation_state_module,
+            "ensure_evaluation_state_storage",
+            return_value=False,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "almacenamiento durable de evaluación",
+            ):
+                save_evaluation_state(
+                    storage,
+                    self.phone,
+                    state="evaluacion_esperando_respuesta_resolucion",
+                    folio="472988",
+                    visible_prompt="¿Está de acuerdo con la resolución?",
+                )
+
+        self.assertIsNone(get_evaluation_state(None, self.phone))
+
+    def test_durable_save_raises_when_database_write_fails(self):
+        class FailingCursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def execute(self, *_args, **_kwargs):
+                raise OSError("database unavailable")
+
+        class FailingConnection:
+            def cursor(self):
+                return FailingCursor()
+
+            def close(self):
+                return None
+
+        with (
+            patch.object(
+                evaluation_state_module,
+                "ensure_evaluation_state_storage",
+                return_value=True,
+            ),
+            patch.object(
+                evaluation_state_module,
+                "_connect",
+                return_value=FailingConnection(),
+            ),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "No se pudo persistir la evaluación",
+            ):
+                save_evaluation_state(
+                    object(),
+                    self.phone,
+                    state="evaluacion_esperando_respuesta_resolucion",
+                    folio="472988",
+                    visible_prompt="¿Está de acuerdo con la resolución?",
+                )
+
+        self.assertIsNone(get_evaluation_state(None, self.phone))
+
 
 if __name__ == "__main__":
     unittest.main()

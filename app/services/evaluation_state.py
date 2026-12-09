@@ -105,6 +105,13 @@ def save_evaluation_state(
         _memory_states[key] = record.copy()
 
     if not ensure_evaluation_state_storage(storage):
+        if storage is not None:
+            with _memory_lock:
+                if _memory_states.get(key, {}).get("updated_at") == timestamp:
+                    _memory_states.pop(key, None)
+            raise RuntimeError(
+                f"No se pudo preparar el almacenamiento durable de evaluación para {key}"
+            )
         return record
 
     conn = None
@@ -140,6 +147,12 @@ def save_evaluation_state(
         conn.commit()
     except Exception as error:
         logger.error("No se pudo persistir evaluación para %s: %s", key, error)
+        with _memory_lock:
+            if _memory_states.get(key, {}).get("updated_at") == timestamp:
+                _memory_states.pop(key, None)
+        raise RuntimeError(
+            f"No se pudo persistir la evaluación para {key}"
+        ) from error
     finally:
         if conn is not None:
             conn.close()

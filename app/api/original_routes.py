@@ -1054,6 +1054,7 @@ async def handle_evaluation_response(
         folio = getattr(session, 'evaluation_folio', 'UNKNOWN')
         evaluation_client_id = getattr(session, 'evaluation_client_id', client_id)
         evaluation_channel_id = getattr(session, 'evaluation_channel_id', channel_id)
+        validation_message = EVALUATION_RESOLUTION_PROMPT
 
         session.evaluation_state = EVALUATION_STATES["WAITING_RESOLUTION_RESPONSE"]
         session.evaluation_client_id = evaluation_client_id
@@ -1067,6 +1068,7 @@ async def handle_evaluation_response(
             client_id=evaluation_client_id,
             channel_id=evaluation_channel_id,
             transport=transport,
+            visible_prompt=validation_message,
         )
 
         try:
@@ -1080,23 +1082,15 @@ async def handle_evaluation_response(
         except Exception as e:
             logger.error(f"❌ [EVAL] Error enviando conclusión para folio {folio}: {str(e)}")
 
-        validation_message = EVALUATION_RESOLUTION_PROMPT
         prompt_sent = await send_chat2desk_message_direct(
             evaluation_client_id,
             evaluation_channel_id,
             validation_message,
             transport,
         )
-        if prompt_sent:
-            save_evaluation_state(
-                storage,
-                from_number,
-                state=session.evaluation_state,
-                folio=folio,
-                client_id=evaluation_client_id,
-                channel_id=evaluation_channel_id,
-                transport=transport,
-                visible_prompt=validation_message,
+        if not prompt_sent:
+            raise RuntimeError(
+                f"Chat2Desk no confirmó la pregunta de resolución del folio {folio}"
             )
         logger.critical(f"✅ [EVAL] Evaluación activada para folio {folio} desde WAITING_OK_CLICK")
         return True
@@ -1107,6 +1101,14 @@ async def handle_evaluation_response(
         
         if respuesta in ["si", "s", "sí"]:
             # Usuario está de acuerdo, pedir calificación
+            rating_message = """¿Qué te pareció la atención de tu reporte?
+    1. 😒 Pésimo
+    2. 😑 Malo
+    3. 🤔 Bien
+    4. 😃 Muy bien
+    5. 😍 Excelente
+
+    Escribe el número de la opción que quieres seleccionar."""
             session.evaluation_state = EVALUATION_STATES["WAITING_RATING"]
             session.update_activity()
             save_evaluation_state(
@@ -1117,16 +1119,8 @@ async def handle_evaluation_response(
                 client_id=client_id,
                 channel_id=channel_id,
                 transport=transport,
+                visible_prompt=rating_message,
             )
-            
-            rating_message = """¿Qué te pareció la atención de tu reporte?
-    1. 😒 Pésimo
-    2. 😑 Malo  
-    3. 🤔 Bien
-    4. 😃 Muy bien
-    5. 😍 Excelente
-
-    Escribe el número de la opción que quieres seleccionar."""
 
             prompt_sent = await send_chat2desk_message_direct(
                 client_id,
@@ -1134,22 +1128,14 @@ async def handle_evaluation_response(
                 rating_message,
                 transport,
             )
-            if prompt_sent:
-                save_evaluation_state(
-                    storage,
-                    from_number,
-                    state=session.evaluation_state,
-                    folio=getattr(session, 'evaluation_folio', ''),
-                    client_id=client_id,
-                    channel_id=channel_id,
-                    transport=transport,
-                    visible_prompt=rating_message,
-                )
+            if not prompt_sent:
+                raise RuntimeError("Chat2Desk no confirmó la pregunta de calificación")
             logger.critical(f"✅ [EVALUACIÓN] Usuario {from_number} acordó con resolución")
             return True
             
         elif respuesta in ["no", "n"]:
             # Usuario no está de acuerdo, pedir motivo
+            reason_message = "¿Podrías indicarnos el motivo por el cuál no tuvo resolución?"
             session.evaluation_state = EVALUATION_STATES["WAITING_REASON"]
             session.update_activity()
             save_evaluation_state(
@@ -1160,26 +1146,16 @@ async def handle_evaluation_response(
                 client_id=client_id,
                 channel_id=channel_id,
                 transport=transport,
+                visible_prompt=reason_message,
             )
-            
-            reason_message = "¿Podrías indicarnos el motivo por el cuál no tuvo resolución?"
             prompt_sent = await send_chat2desk_message_direct(
                 client_id,
                 channel_id,
                 reason_message,
                 transport,
             )
-            if prompt_sent:
-                save_evaluation_state(
-                    storage,
-                    from_number,
-                    state=session.evaluation_state,
-                    folio=getattr(session, 'evaluation_folio', ''),
-                    client_id=client_id,
-                    channel_id=channel_id,
-                    transport=transport,
-                    visible_prompt=reason_message,
-                )
+            if not prompt_sent:
+                raise RuntimeError("Chat2Desk no confirmó la pregunta de desacuerdo")
             logger.critical(f"⚠️ [EVALUACIÓN] Usuario {from_number} NO acordó con resolución")
             return True
             
@@ -1429,9 +1405,15 @@ async def send_chat2desk_message_direct(client_id, channel_id, text, transport="
     if normalized_text:
         dedup_key = f"{client_id}:{channel_id}:{transport}:{normalized_text}"
         if recent_direct_message_keys.contains(dedup_key):
-            logger.warning(f"🚫 [DIRECT DEDUP] Mensaje directo duplicado bloqueado: {normalized_text[:80]}...")
-            return False
-        recent_direct_message_keys.add(dedup_key)
+            # The first request already delivered this exact message. Treat
+            # the deduplicated retry as an idempotent success so callers can
+            # finish persisting the state associated with the prompt.
+            logger.warning(
+                "♻️ [DIRECT DEDUP] Mensaje directo ya entregado; "
+                "reintento confirmado: %s...",
+                normalized_text[:80],
+            )
+            return True
 
     try:
         api_token = os.getenv("CHAT2DESK_API_TOKEN")
@@ -1458,6 +1440,11 @@ async def send_chat2desk_message_direct(client_id, channel_id, text, transport="
             response.status_code == 200
             and direct_response_data.get("status") == "success"
         ):
+            if dedup_key:
+                # Only confirmed deliveries enter the idempotency cache. A
+                # concurrent/in-flight attempt must never be mistaken for a
+                # successful send.
+                recent_direct_message_keys.add(dedup_key)
             persist_bot_outbound_marker(
                 LocalStorage(),
                 str(client_id),
@@ -9838,6 +9825,7 @@ async def _process_whatsapp_request(request):
                             user_sessions[from_number] = WhatsAppSession(ChatMessageHistory())
                         
                         session = user_sessions[from_number]
+                        validation_message = EVALUATION_RESOLUTION_PROMPT
                         session.evaluation_state = EVALUATION_STATES["WAITING_RESOLUTION_RESPONSE"]  # DIRECTO A ESPERANDO RESPUESTA
                         session.evaluation_folio = reporte_id
                         session.evaluation_client_id = client_id
@@ -9851,6 +9839,7 @@ async def _process_whatsapp_request(request):
                             client_id=client_id,
                             channel_id=channel_id,
                             transport=transport,
+                            visible_prompt=validation_message,
                         )
 
                         logger.critical(f"🎯 [HSM+OK] ✅ Estado configurado:")
@@ -9868,23 +9857,15 @@ async def _process_whatsapp_request(request):
                         
                         # Enviar pregunta de evaluación
                         logger.critical(f"📤 [HSM+OK] Enviando pregunta de evaluación")
-                        validation_message = EVALUATION_RESOLUTION_PROMPT
                         prompt_sent = await send_chat2desk_message_direct(
                             client_id,
                             channel_id,
                             validation_message,
                             transport,
                         )
-                        if prompt_sent:
-                            save_evaluation_state(
-                                db,
-                                from_number,
-                                state=session.evaluation_state,
-                                folio=reporte_id,
-                                client_id=client_id,
-                                channel_id=channel_id,
-                                transport=transport,
-                                visible_prompt=validation_message,
+                        if not prompt_sent:
+                            raise RuntimeError(
+                                "Chat2Desk no confirmó la pregunta de resolución citada"
                             )
                         
                         logger.critical(f"✅ [HSM+OK] Evaluación iniciada exitosamente para reporte {reporte_id}")
@@ -9896,13 +9877,6 @@ async def _process_whatsapp_request(request):
                         try:
                             # Fallback mínimo
                             validation_message = EVALUATION_RESOLUTION_PROMPT
-                            prompt_sent = await send_chat2desk_message_direct(
-                                client_id,
-                                channel_id,
-                                validation_message,
-                                transport,
-                            )
-                            
                             # Configurar estado básico
                             if from_number not in user_sessions:
                                 user_sessions[from_number] = WhatsAppSession(ChatMessageHistory())
@@ -9921,10 +9895,18 @@ async def _process_whatsapp_request(request):
                                 client_id=client_id,
                                 channel_id=channel_id,
                                 transport=transport,
-                                visible_prompt=(
-                                    validation_message if prompt_sent else None
-                                ),
+                                visible_prompt=validation_message,
                             )
+                            prompt_sent = await send_chat2desk_message_direct(
+                                client_id,
+                                channel_id,
+                                validation_message,
+                                transport,
+                            )
+                            if not prompt_sent:
+                                raise RuntimeError(
+                                    "Chat2Desk no confirmó la pregunta de resolución fallback"
+                                )
                             
                             return JSONResponse(content={"status": True, "message": "Evaluación iniciada (fallback)"})
                         except Exception as fallback_error:

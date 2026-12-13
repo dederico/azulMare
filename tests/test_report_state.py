@@ -1,9 +1,16 @@
 import unittest
 from datetime import datetime, timezone
+from unittest.mock import MagicMock, patch
 
 from app.services.report_state import (
     _json_safe,
+    consume_report_draft_resume,
     ensure_report_session_defaults,
+    pause_report_draft_for_inactivity,
+    purge_expired_paused_report_states,
+    report_draft_can_resume,
+    report_draft_is_paused_for_inactivity,
+    report_draft_resume_is_expired,
 )
 
 
@@ -53,6 +60,85 @@ class ReportStateTests(unittest.TestCase):
         self.assertEqual(result["location"], "Vasconcelos")
         self.assertEqual(result["images"], ["https://example.test/a.jpg"])
         self.assertTrue(result["image_prompted"])
+
+    def test_inactivity_pause_preserves_report_and_images_with_expiration(self):
+        session = {
+            "report_intent_confirmed": True,
+            "images": ["https://example.test/report.jpg"],
+            "pending_images": ["https://example.test/pending.jpg"],
+        }
+
+        paused = pause_report_draft_for_inactivity(
+            session,
+            ttl_seconds=24 * 60 * 60,
+            now=100.0,
+        )
+
+        self.assertIsNot(paused, session)
+        self.assertEqual(paused["images"], session["images"])
+        self.assertEqual(paused["pending_images"], session["pending_images"])
+        self.assertEqual(paused["inactivity_paused_at"], 100.0)
+        self.assertEqual(paused["resume_expires_at"], 86500.0)
+        self.assertTrue(report_draft_is_paused_for_inactivity(paused))
+        self.assertTrue(report_draft_can_resume(paused, now=86499.0))
+        self.assertFalse(report_draft_resume_is_expired(paused, now=86499.0))
+
+    def test_inactivity_draft_expires_at_resume_deadline(self):
+        paused = pause_report_draft_for_inactivity(
+            {"report_intent_confirmed": True},
+            ttl_seconds=60,
+            now=100.0,
+        )
+
+        self.assertFalse(report_draft_can_resume(paused, now=160.0))
+        self.assertTrue(report_draft_resume_is_expired(paused, now=160.0))
+
+    def test_resume_marker_is_one_shot_and_keeps_report_fields(self):
+        paused = pause_report_draft_for_inactivity(
+            {
+                "report_intent_confirmed": True,
+                "pending_finalization_field": "selection7",
+                "pending_images": ["https://example.test/report.jpg"],
+            },
+            ttl_seconds=60,
+            now=100.0,
+        )
+
+        self.assertTrue(consume_report_draft_resume(paused))
+        self.assertFalse(report_draft_is_paused_for_inactivity(paused))
+        self.assertEqual(paused["pending_finalization_field"], "selection7")
+        self.assertEqual(
+            paused["pending_images"],
+            ["https://example.test/report.jpg"],
+        )
+        self.assertFalse(consume_report_draft_resume(paused))
+
+    def test_expired_paused_drafts_are_physically_purged(self):
+        cursor = MagicMock()
+        cursor.rowcount = 2
+        connection = MagicMock()
+        connection.cursor.return_value.__enter__.return_value = cursor
+
+        with (
+            patch(
+                "app.services.report_state.ensure_report_state_storage",
+                return_value=True,
+            ),
+            patch(
+                "app.services.report_state._connect",
+                return_value=connection,
+            ),
+        ):
+            removed = purge_expired_paused_report_states(
+                MagicMock(),
+                now=86500.0,
+            )
+
+        self.assertEqual(removed, 2)
+        self.assertIn("resume_expires_at", cursor.execute.call_args.args[0])
+        self.assertEqual(cursor.execute.call_args.args[1], (86500.0,))
+        connection.commit.assert_called_once_with()
+        connection.close.assert_called_once_with()
 
 
 if __name__ == "__main__":

@@ -289,11 +289,16 @@ from app.services.whatsapp_failover import (
     stage_primary_inbound,
 )
 from app.services.report_state import (
+    consume_report_draft_resume,
     delete_report_state,
     ensure_report_session_defaults,
     ensure_report_state_storage,
     load_channel_report_state,
     load_report_state,
+    pause_report_draft_for_inactivity,
+    purge_expired_paused_report_states,
+    report_draft_can_resume,
+    report_draft_resume_is_expired,
     save_report_state,
 )
 from app.services.greeting_outbox import (
@@ -1913,6 +1918,10 @@ BOT_GRACE_PERIOD = 10
 user_answers = {}
 closed_by_inactivity = {}  # key: phone_number, value: expiration_timestamp
 INACTIVITY_COOLDOWN = 15 * 60  # 15 minutos en segundos - periodo para NO reactivar después de cierre
+REPORT_DRAFT_RESUME_TTL_SECONDS = max(
+    60,
+    int(os.getenv("REPORT_DRAFT_RESUME_TTL_SECONDS", str(24 * 60 * 60))),
+)
 hsm_sent_reports = {}
 sent_evaluation_messages = {} 
 
@@ -4289,6 +4298,12 @@ def prepare_inbound_session_boundary(
             pending_evaluation_prompt,
         )
     )
+    with report_sessions_lock:
+        resumable_report_session = report_sessions.get(from_number)
+        resuming_report_draft = bool(
+            report_session_has_confirmed_intent(resumable_report_session)
+            and report_draft_can_resume(resumable_report_session)
+        )
     boundary_requested = should_send_initial_greeting(
         is_new_request=bool(payload.get("is_new_request")),
         history_available=True,
@@ -4309,6 +4324,16 @@ def prepare_inbound_session_boundary(
             pending_evaluation_state,
             uid,
         )
+    if resuming_report_draft:
+        # Chat2Desk opens a fresh visible conversation after its inactivity
+        # notice. The report itself is a separate, durable draft: consume the
+        # one-shot resume marker without greeting again or advancing its epoch.
+        boundary_requested = False
+        logger.critical(
+            "📝 [REPORT DRAFT RESUME] phone=%s uid=%s",
+            from_number,
+            uid,
+        )
     if replaying_same_new_request:
         # Chat2Desk may retry the same webhook after SAM already sent the
         # greeting but before the complete turn was acknowledged. The retry
@@ -4316,7 +4341,17 @@ def prepare_inbound_session_boundary(
         # a second institutional greeting.
         boundary_requested = False
     greeting_required = False
-    if not replaying_same_new_request and not preserve_pending_evaluation:
+    if resuming_report_draft:
+        # Finalizing the pending greeting flag prevents a delayed retry from
+        # injecting the institutional welcome halfway through the draft.
+        mark_session_greeting_sent(
+            from_number,
+            lifecycle_session_key,
+            storage=db,
+        )
+        with report_sessions_lock:
+            consume_report_draft_resume(report_sessions.get(from_number))
+    elif not replaying_same_new_request and not preserve_pending_evaluation:
         greeting_required = claim_session_greeting(
             from_number,
             lifecycle_session_key,
@@ -5454,6 +5489,12 @@ async def check_inactivity():
     while True:
         await asyncio.sleep(60)
         db = LocalStorage()
+        expired_drafts = purge_expired_paused_report_states(db)
+        if expired_drafts:
+            logger.info(
+                "🧹 [REPORT DRAFTS] borradores vencidos eliminados=%s",
+                expired_drafts,
+            )
 
         inactivity_candidates = list_inactivity_candidates(
             threshold_seconds=INACTIVITY_THRESHOLD,
@@ -5546,6 +5587,54 @@ async def check_inactivity():
                     session.evaluation_folio = None
                     session.last_hsm_time = None
 
+                persisted_report = load_report_state(db, number)
+                persisted_report_session = (
+                    persisted_report.get("report_session")
+                    if persisted_report
+                    else None
+                )
+                report_session_to_pause = None
+                report_answers_to_pause = {}
+                if report_session_has_confirmed_intent(local_report_session):
+                    report_session_to_pause = local_report_session
+                    report_answers_to_pause = deepcopy(
+                        user_answers.get(number)
+                        or (persisted_report or {}).get("user_answers")
+                        or {}
+                    )
+                elif report_session_has_confirmed_intent(persisted_report_session):
+                    report_session_to_pause = persisted_report_session
+                    report_answers_to_pause = deepcopy(
+                        (persisted_report or {}).get("user_answers") or {}
+                    )
+
+                paused_report_draft = pause_report_draft_for_inactivity(
+                    report_session_to_pause,
+                    ttl_seconds=REPORT_DRAFT_RESUME_TTL_SECONDS,
+                )
+                if paused_report_draft:
+                    current_epoch = int(
+                        lifecycle_state.get("conversation_epoch") or 0
+                    )
+                    if not save_report_state(
+                        db,
+                        number,
+                        paused_report_draft,
+                        report_answers_to_pause,
+                        conversation_epoch=current_epoch,
+                    ):
+                        raise RuntimeError(
+                            "No se pudo conservar el borrador antes del cierre"
+                        )
+                    logger.critical(
+                        "⏸️ [REPORT DRAFT PAUSED] phone=%s expires_at=%s "
+                        "images=%s pending_images=%s",
+                        number,
+                        paused_report_draft.get("resume_expires_at"),
+                        len(paused_report_draft.get("images") or []),
+                        len(paused_report_draft.get("pending_images") or []),
+                    )
+
                 api_token = os.getenv("CHAT2DESK_API_TOKEN")
                 if not api_token:
                     raise RuntimeError("CHAT2DESK_API_TOKEN no está configurado")
@@ -5604,9 +5693,19 @@ async def check_inactivity():
                             "channel_id": lifecycle_channel_id,
                             "transport": lifecycle_transport,
                             "text": (
-                                "Parece que te ausentaste. La conversación se cerró por "
-                                "inactividad. Mándanos un mensaje para comenzar de nuevo. "
-                                "¡Aquí estaremos!😊"
+                                (
+                                    "Parece que te ausentaste. La conversación se cerró por "
+                                    "inactividad, pero conservé tu reporte y la información "
+                                    "que compartiste. "
+                                    "Mándanos un mensaje dentro de las próximas 24 horas para "
+                                    "continuar donde nos quedamos. ¡Aquí estaremos!😊"
+                                )
+                                if paused_report_draft
+                                else (
+                                    "Parece que te ausentaste. La conversación se cerró por "
+                                    "inactividad. Mándanos un mensaje para comenzar de nuevo. "
+                                    "¡Aquí estaremos!😊"
+                                )
                             ),
                         },
                         headers=headers,
@@ -5634,6 +5733,25 @@ async def check_inactivity():
                     continue
 
                 persist_context_reset_marker(db, number, "inactivity", claim_uid)
+                if paused_report_draft:
+                    resumed_epoch = int(
+                        (get_lifecycle_state(number, storage=db) or {}).get(
+                            "conversation_epoch", 0
+                        )
+                    )
+                    if not save_report_state(
+                        db,
+                        number,
+                        paused_report_draft,
+                        report_answers_to_pause,
+                        conversation_epoch=resumed_epoch,
+                    ):
+                        # The pre-boundary snapshot remains durable and can be
+                        # adopted on the returning inbound as a safe fallback.
+                        logger.error(
+                            "No se pudo actualizar el epoch del borrador pausado para %s",
+                            number,
+                        )
                 clear_local_conversation_context(number, drop_session=True)
                 closed_by_inactivity[number] = (
                     datetime.now().timestamp() + INACTIVITY_COOLDOWN
@@ -6502,15 +6620,51 @@ def _restore_durable_report_context(storage, payload):
         transport=channel_identity.transport,
         conversation_epoch=current_epoch,
     )
-    if persisted and int(persisted.get("conversation_epoch") or 0) != current_epoch:
-        logger.warning(
-            "🚫 [STALE REPORT STATE] phone=%s persisted_epoch=%s current_epoch=%s",
+    if persisted and report_draft_resume_is_expired(
+        persisted.get("report_session")
+    ):
+        logger.info(
+            "⌛ [REPORT DRAFT EXPIRED] phone=%s",
             conversation_key,
-            persisted.get("conversation_epoch"),
-            current_epoch,
         )
         delete_report_state(storage, conversation_key)
         persisted = None
+    if persisted and int(persisted.get("conversation_epoch") or 0) != current_epoch:
+        persisted_session = persisted.get("report_session")
+        if (
+            report_session_has_confirmed_intent(persisted_session)
+            and report_draft_can_resume(persisted_session)
+        ):
+            adopted = save_report_state(
+                storage,
+                conversation_key,
+                persisted_session,
+                persisted.get("user_answers") or {},
+                conversation_epoch=current_epoch,
+            )
+            if adopted:
+                logger.critical(
+                    "📝 [REPORT DRAFT ADOPTED] phone=%s old_epoch=%s current_epoch=%s",
+                    conversation_key,
+                    persisted.get("conversation_epoch"),
+                    current_epoch,
+                )
+                persisted["conversation_epoch"] = current_epoch
+            else:
+                logger.error(
+                    "No se pudo adoptar borrador reanudable para %s",
+                    conversation_key,
+                )
+                persisted = None
+        else:
+            logger.warning(
+                "🚫 [STALE REPORT STATE] phone=%s persisted_epoch=%s current_epoch=%s",
+                conversation_key,
+                persisted.get("conversation_epoch"),
+                current_epoch,
+            )
+            delete_report_state(storage, conversation_key)
+            persisted = None
     discard_unconfirmed = False
     with report_sessions_lock:
         if persisted and persisted.get("report_session"):

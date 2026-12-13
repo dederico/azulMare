@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from copy import deepcopy
 from datetime import datetime
 from typing import Any
 
@@ -16,8 +17,78 @@ from app.util.logger import logger
 
 
 REPORT_STATE_TABLE = "conversation_report_state"
+REPORT_DRAFT_PAUSED_AT_KEY = "inactivity_paused_at"
+REPORT_DRAFT_RESUME_EXPIRES_AT_KEY = "resume_expires_at"
 _schema_lock = threading.Lock()
 _schema_ready = False
+
+
+def pause_report_draft_for_inactivity(
+    report_session: dict[str, Any] | None,
+    *,
+    ttl_seconds: float,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Return a durable, expiring snapshot that can cross a chat boundary."""
+    if not isinstance(report_session, dict) or not report_session:
+        return None
+    paused_at = time.time() if now is None else float(now)
+    paused_session = deepcopy(report_session)
+    paused_session[REPORT_DRAFT_PAUSED_AT_KEY] = paused_at
+    paused_session[REPORT_DRAFT_RESUME_EXPIRES_AT_KEY] = paused_at + max(
+        0.0,
+        float(ttl_seconds),
+    )
+    return paused_session
+
+
+def report_draft_is_paused_for_inactivity(
+    report_session: dict[str, Any] | None,
+) -> bool:
+    session = report_session or {}
+    return (
+        session.get(REPORT_DRAFT_PAUSED_AT_KEY) is not None
+        and session.get(REPORT_DRAFT_RESUME_EXPIRES_AT_KEY) is not None
+    )
+
+
+def report_draft_resume_is_expired(
+    report_session: dict[str, Any] | None,
+    *,
+    now: float | None = None,
+) -> bool:
+    if not report_draft_is_paused_for_inactivity(report_session):
+        return False
+    try:
+        expires_at = float(
+            (report_session or {}).get(REPORT_DRAFT_RESUME_EXPIRES_AT_KEY)
+        )
+    except (TypeError, ValueError):
+        return True
+    current_time = time.time() if now is None else float(now)
+    return expires_at <= current_time
+
+
+def report_draft_can_resume(
+    report_session: dict[str, Any] | None,
+    *,
+    now: float | None = None,
+) -> bool:
+    return report_draft_is_paused_for_inactivity(
+        report_session
+    ) and not report_draft_resume_is_expired(report_session, now=now)
+
+
+def consume_report_draft_resume(
+    report_session: dict[str, Any] | None,
+) -> bool:
+    """Clear the one-shot resume marker after the first returning inbound."""
+    if not isinstance(report_session, dict):
+        return False
+    had_marker = report_draft_is_paused_for_inactivity(report_session)
+    report_session.pop(REPORT_DRAFT_PAUSED_AT_KEY, None)
+    report_session.pop(REPORT_DRAFT_RESUME_EXPIRES_AT_KEY, None)
+    return had_marker
 
 
 def ensure_report_session_defaults(
@@ -342,6 +413,49 @@ def delete_report_state(storage, phone_number: str) -> bool:
             changed = cursor.rowcount > 0
         conn.commit()
         return changed
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def purge_expired_paused_report_states(
+    storage,
+    *,
+    now: float | None = None,
+) -> int:
+    """Physically remove report drafts whose inactivity resume window ended."""
+    if not ensure_report_state_storage(storage):
+        return 0
+    current_time = time.time() if now is None else float(now)
+    conn = None
+    try:
+        conn = _connect(storage)
+        with conn.cursor() as cursor:
+            cursor.execute(
+                f"""
+                DELETE FROM {REPORT_STATE_TABLE}
+                WHERE report_session IS NOT NULL
+                  AND CASE
+                      WHEN jsonb_typeof(
+                          report_session->'{REPORT_DRAFT_RESUME_EXPIRES_AT_KEY}'
+                      ) = 'number'
+                      THEN (
+                          report_session->>'{REPORT_DRAFT_RESUME_EXPIRES_AT_KEY}'
+                      )::double precision
+                      ELSE NULL
+                  END <= %s
+                """,
+                (current_time,),
+            )
+            removed = max(0, int(cursor.rowcount or 0))
+        conn.commit()
+        return removed
+    except Exception as error:
+        logger.exception(
+            "No se pudieron depurar borradores de reporte vencidos: %s",
+            error,
+        )
+        return 0
     finally:
         if conn is not None:
             conn.close()

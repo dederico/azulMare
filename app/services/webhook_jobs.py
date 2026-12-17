@@ -99,6 +99,23 @@ def build_webhook_event_key(payload: dict[str, Any]) -> str:
     return f"{hook_type}:{message_type}:sha256:{hashlib.sha256(canonical.encode()).hexdigest()}"
 
 
+def should_drop_stale_queued_inbound(
+    payload: dict[str, Any],
+    *,
+    queue_seconds: float,
+    max_age_seconds: float,
+) -> bool:
+    """Prevent a recovered backlog from triggering hours-late model calls."""
+    if str(payload.get("type") or "").strip().casefold() != "from_client":
+        return False
+    try:
+        queued_for = max(0.0, float(queue_seconds))
+        maximum_age = float(max_age_seconds)
+    except (TypeError, ValueError):
+        return False
+    return maximum_age > 0 and queued_for > maximum_age
+
+
 def enqueue_webhook_job(storage, payload: dict[str, Any], query_params=None) -> tuple[bool, str]:
     if not ensure_webhook_job_storage(storage):
         raise RuntimeError("cola durable no disponible")

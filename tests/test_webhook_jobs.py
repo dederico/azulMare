@@ -4,10 +4,36 @@ from unittest.mock import MagicMock, patch
 from app.services.webhook_jobs import (
     build_webhook_event_key,
     has_newer_pending_inbound_job,
+    should_drop_stale_queued_inbound,
 )
 
 
 class WebhookJobTests(unittest.TestCase):
+    def test_stale_queued_inbound_is_dropped(self):
+        self.assertTrue(
+            should_drop_stale_queued_inbound(
+                {"type": "from_client"},
+                queue_seconds=1800.01,
+                max_age_seconds=1800,
+            )
+        )
+
+    def test_fresh_inbound_and_outbox_are_not_dropped(self):
+        self.assertFalse(
+            should_drop_stale_queued_inbound(
+                {"type": "from_client"},
+                queue_seconds=1800,
+                max_age_seconds=1800,
+            )
+        )
+        self.assertFalse(
+            should_drop_stale_queued_inbound(
+                {"type": "to_client"},
+                queue_seconds=25000,
+                max_age_seconds=1800,
+            )
+        )
+
     def test_message_events_have_stable_transport_specific_key(self):
         payload = {
             "message_id": 970590378,

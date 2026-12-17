@@ -147,6 +147,7 @@ from app.services.conversation_policy import (
     classify_emergency_declaration,
     classify_emergency_turn,
     classify_handoff_signal,
+    classify_inbound_provider_noise,
     classify_post_folio_continuity,
     consume_report_prompt_attempt,
     classify_optional_image_answer,
@@ -266,6 +267,7 @@ from app.services.webhook_jobs import (
     ensure_webhook_job_storage,
     fail_webhook_job,
     has_newer_pending_inbound_job,
+    should_drop_stale_queued_inbound,
 )
 from app.services.chat2desk_channel_identity import (
     extract_chat2desk_channel_identity,
@@ -1909,6 +1911,9 @@ applied_context_reset_markers = {}
 recent_bot_outbound_messages = {}  # key: phone_number, value: {text: normalized_text, expires_at: timestamp}
 STALE_RETURN_EVENT_TOLERANCE_SECONDS = 1.0
 STALE_INBOUND_EVENT_MAX_AGE_SECONDS = 30 * 60
+WEBHOOK_QUEUE_MAX_AGE_SECONDS = int(
+    os.getenv("WEBHOOK_QUEUE_MAX_AGE_SECONDS", str(30 * 60))
+)
 STALE_OPERATOR_OUTBOX_MAX_AGE_SECONDS = int(os.getenv("STALE_OPERATOR_OUTBOX_MAX_AGE_SECONDS", str(30 * 60)))
 OPERATOR_OUTBOX_MARKER_GRACE_SECONDS = float(os.getenv("OPERATOR_OUTBOX_MARKER_GRACE_SECONDS", "2"))
 PENDING_HUMAN_TRANSFER_TTL_SECONDS = float(
@@ -6308,6 +6313,19 @@ def should_ignore_message(message_text, message_type, from_number=None):
     # 2. Ignorar mensajes que no son del cliente
     if message_type != 'from_client':
         return True, f"Mensaje tipo {message_type} ignorado"
+
+    # Chat2Desk placeholders and unmistakable output from another automated
+    # assistant are not citizen intent. Stop them before history persistence or
+    # an OpenAI call to prevent bot-to-bot loops.
+    provider_noise = classify_inbound_provider_noise(message_text)
+    if provider_noise:
+        logger.warning(
+            "🚫 [AUTOMATED INBOUND NOISE] phone=%s reason=%s body=%s",
+            from_number,
+            provider_noise,
+            _truncate_for_log(message_text or "", 180),
+        )
+        return True, f"Ruido automatizado ignorado ({provider_noise})"
     
     # 3. Ignorar echos de notificaciones de timeout
     if is_timeout_notification_echo(message_text):
@@ -6931,6 +6949,37 @@ async def process_chat2desk_webhook_jobs():
                 )
                 queue_seconds = max(0.0, time.time() - received_at)
 
+                if should_drop_stale_queued_inbound(
+                    payload,
+                    queue_seconds=queue_seconds,
+                    max_age_seconds=WEBHOOK_QUEUE_MAX_AGE_SECONDS,
+                ):
+                    phone_number = (
+                        extract_chat2desk_channel_identity(payload).conversation_key
+                        or "unknown"
+                    )
+                    await asyncio.to_thread(
+                        complete_webhook_job,
+                        storage,
+                        job["id"],
+                        job["claim_token"],
+                    )
+                    processing_seconds = time.monotonic() - processing_started_at
+                    logger.warning(
+                        "⏱️ [WEBHOOK LATENCY] transport=%s event_key=%s phone=%s "
+                        "queue_seconds=%.3f processing_seconds=%.3f total_seconds=%.3f "
+                        "status=discarded_stale_queue attempts=%s max_queue_age_seconds=%s",
+                        transport,
+                        job["event_key"],
+                        phone_number,
+                        queue_seconds,
+                        processing_seconds,
+                        max(0.0, time.time() - received_at),
+                        job["attempts"],
+                        WEBHOOK_QUEUE_MAX_AGE_SECONDS,
+                    )
+                    continue
+
                 phone_number = await asyncio.to_thread(
                     _restore_durable_report_context,
                     storage,
@@ -6950,10 +6999,15 @@ async def process_chat2desk_webhook_jobs():
                 if status_code >= 500:
                     raise RuntimeError(f"procesador devolvió HTTP {status_code}")
                 result_body = getattr(result, "body", b"")
+                delivery_status = "success"
+                terminal_reason = None
                 if result_body:
                     decoded = json.loads(result_body.decode("utf-8"))
                     if decoded.get("status") is False or decoded.get("error"):
                         raise RuntimeError(decoded.get("error") or "procesamiento no confirmado")
+                    if decoded.get("delivered") is False:
+                        delivery_status = "terminal_non_delivery"
+                        terminal_reason = decoded.get("terminal_reason") or "unspecified"
 
                 await asyncio.to_thread(
                     complete_webhook_job,
@@ -6965,14 +7019,16 @@ async def process_chat2desk_webhook_jobs():
                 logger.info(
                     "⏱️ [WEBHOOK LATENCY] transport=%s event_key=%s phone=%s "
                     "queue_seconds=%.3f processing_seconds=%.3f total_seconds=%.3f "
-                    "status=success attempts=%s",
+                    "status=%s attempts=%s terminal_reason=%s",
                     transport,
                     job["event_key"],
                     phone_number,
                     queue_seconds,
                     processing_seconds,
                     max(0.0, time.time() - received_at),
+                    delivery_status,
                     job["attempts"],
+                    terminal_reason,
                 )
             except asyncio.CancelledError:
                 raise
@@ -13855,7 +13911,12 @@ async def _process_whatsapp_request(request):
                 # Cliente bloqueado
                 if any("blocked" in str(error).lower() for error in client_errors):
                     logger.warning(f"Cliente {from_number} está bloqueado en Chat2Desk")
-                    content = {"status": True, "message": "Cliente bloqueado - no se envió mensaje"}
+                    content = {
+                        "status": True,
+                        "delivered": False,
+                        "terminal_reason": "client_blocked",
+                        "message": "Cliente bloqueado - no se envió mensaje",
+                    }
                     
                 # Cliente no existe  
                 elif any("does not exist" in str(error) for error in client_errors):

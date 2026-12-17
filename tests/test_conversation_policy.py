@@ -16,6 +16,7 @@ from app.services.conversation_policy import (
     classify_emergency_turn,
     classify_optional_image_answer,
     classify_handoff_signal,
+    classify_inbound_provider_noise,
     consume_report_prompt_attempt,
     context_reset_marker_uid,
     dialog_transfer_confirms_pending_control,
@@ -60,6 +61,34 @@ from app.services.conversation_policy import (
 
 
 class AutomaticReportPolicyTests(unittest.TestCase):
+    def test_provider_unknown_placeholder_is_noise(self):
+        self.assertEqual(
+            classify_inbound_provider_noise("Message type unknown"),
+            "chat2desk_unknown_message_type",
+        )
+
+    def test_quali_bot_messages_are_noise(self):
+        self.assertEqual(
+            classify_inbound_provider_noise(
+                "¡Hola! Soy Quali, el asistente virtual de Quálitas 🤖"
+            ),
+            "external_bot_quali_greeting",
+        )
+        self.assertEqual(
+            classify_inbound_provider_noise(
+                "Para comunicarte conmigo: selecciona la opción que te interesa. "
+                "Escribe frases breves con lo que quieres saber."
+            ),
+            "external_bot_menu",
+        )
+
+    def test_citizen_mention_of_qualitas_is_not_noise(self):
+        self.assertIsNone(
+            classify_inbound_provider_noise(
+                "Quiero reportar un problema que tuve con Qualitas"
+            )
+        )
+
     def test_semantic_report_start_accepts_closed_emergency_vocabulary(self):
         self.assertEqual(
             validate_structured_report_start_emergency("YES"),

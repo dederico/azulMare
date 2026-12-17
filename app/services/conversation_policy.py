@@ -550,6 +550,38 @@ def normalize_policy_text(value: str | None) -> str:
     return " ".join(text.split())
 
 
+def classify_inbound_provider_noise(value: str | None) -> str | None:
+    """Identify high-confidence provider placeholders and external bot output.
+
+    Chat2Desk occasionally emits ``Message type unknown`` as the text of an
+    inbound webhook for an unsupported message. Sending that placeholder to
+    the model creates a reply with no citizen intent. Likewise, a connected
+    WhatsApp number can belong to another automated assistant; only explicit,
+    multi-phrase bot signatures are classified here so ordinary mentions of a
+    company or bot name remain valid citizen messages.
+    """
+    normalized = normalize_policy_text(value)
+    if not normalized:
+        return None
+    if normalized == "message type unknown":
+        return "chat2desk_unknown_message_type"
+    if (
+        "soy quali" in normalized
+        and "asistente virtual de qualitas" in normalized
+    ):
+        return "external_bot_quali_greeting"
+    if all(
+        marker in normalized
+        for marker in (
+            "para comunicarte conmigo",
+            "selecciona la opcion",
+            "escribe frases breves",
+        )
+    ):
+        return "external_bot_menu"
+    return None
+
+
 def resolve_high_confidence_out_of_scope_response(
     message: str | None,
 ) -> str | None:
